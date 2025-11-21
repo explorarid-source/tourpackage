@@ -1,0 +1,856 @@
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, addDoc, setDoc, onSnapshot, collection, query, getDocs, deleteDoc } from 'firebase/firestore';
+import { setLogLevel } from 'firebase/firestore';
+
+// Konstanta & Konfigurasi Firebase (DISEDIAKAN OLEH LINGKUNGAN CANVAS)
+// __app_id, __firebase_config, dan __initial_auth_token adalah variabel global yang wajib digunakan.
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+const API_KEY = ""; // Kunci API untuk Gemini, dibiarkan kosong agar disediakan oleh runtime Canvas
+const GEMINI_MODEL = "gemini-2.5-flash-preview-09-2025";
+
+// Default Content
+const DEFAULT_NOTES = "Kami berharap penawaran ini memenuhi harapan Anda. Silakan hubungi kami untuk kustomisasi lebih lanjut atau pertanyaan.";
+const DEFAULT_TERMS = "Harga dapat berubah sewaktu-waktu. Pembatalan berlaku sesuai kebijakan hotel dan maskapai. Semua paket didasarkan pada minimum 2 (dua) orang kecuali ditentukan lain.";
+const DEFAULT_PAYMENT_TERMS = "Pembayaran DP (Down Payment) sebesar 50% saat konfirmasi. Pelunasan H-14 sebelum tanggal keberangkatan.";
+const DEFAULT_CANCELLATION_TERMS = "Pembatalan setelah DP dikenakan biaya 25%. Pembatalan H-7 dikenakan biaya 75%. Pembatalan H-3 dikenakan biaya 100%.";
+const DEFAULT_PAYMENT_METHOD = "Bank Mandiri PT Explorar Indonesia Corp (132-00-2726898-7)\nBCA Qiyamul Wustha Muhammad (777-200-4691)\nNote: Belum termasuk PPN 11% (Jika diperlukan, PPN dapat ditambahkan).";
+const DEFAULT_CONTACT_INFO = {
+    pic: "Qiyamul Wustha Muhammad (Kim)",
+    phone: "+62 851-6132-5478",
+    email: "explorar.id@gmail.com",
+    address: "Gg Gegerkalong Tengah II No 37"
+};
+
+// Struktur Data Paket Awal
+const initialPackageState = {
+    // I. Informasi Umum Paket
+    title: "Tour Eksklusif Bali 3 Hari 2 Malam",
+    period: "15 - 17 Desember 2025",
+    destination: "Bali",
+    duration: "3 Hari 2 Malam",
+    illustrationUrl: "https://placehold.co/800x400/1D4ED8/FFFFFF?text=Ilustrasi+Paket+Tour",
+    // II. Deskripsi & Rencana Perjalanan
+    shortDescription: "Jelajahi keindahan abadi Bali dengan paket eksklusif 3 hari kami. Nikmati pantai-pantai memukau, sawah terasering yang ikonis, dan pengalaman budaya yang mendalam. Cocok untuk liburan santai atau bulan madu romantis.",
+    refinedItineraryNarrative: null, // New state for AI refined text
+    itinerary: [
+        // Struktur Itinerary diperbarui: time dan durationEstimate dihapus
+        { day: 1, activity: "Tiba di Bandara Ngurah Rai, dijemput oleh tim kami. Check-in hotel. Sore hari bersantai di Pantai Seminyak.", accommodation: "Hotel Bintang 4 di Seminyak", meals: { B: false, L: true, D: true } },
+        { day: 2, activity: "Full day tour: Sawah Tegalalang, Pura Tirta Empul, dan makan siang di Ubud. Sore hari kembali ke hotel.", accommodation: "Hotel Bintang 4 di Seminyak", meals: { B: true, L: true, D: true } },
+        { day: 3, activity: "Sarapan. Acara bebas hingga waktu check-out. Diantar ke bandara untuk penerbangan kembali.", accommodation: "N/A", meals: { B: true, L: false, D: false } },
+    ],
+    // III. Harga & Opsi
+    priceBase: { IDR: 4500000, USD: 300, MYR: 1400, SGD: 400 },
+    additionalPriceOptions: "Upgrade Hotel Bintang 5: IDR 1.500.000 / pax\nTambahan Private Tour Nusa Penida: IDR 950.000 / pax",
+    priceValidity: "Berlaku hingga 31 Januari 2026",
+    // IV. Detail Konten Wajib
+    included: "Tiket pesawat PP kelas ekonomi\nAkomodasi 2 malam\nTransportasi full AC\nTiket masuk objek wisata\nAsuransi Perjalanan",
+    excluded: "Pengeluaran pribadi\nBiaya bagasi berlebih\nTips guide/driver (sukarela)",
+    // V. Syarat & Ketentuan & NOTES
+    notes: DEFAULT_NOTES,
+    terms: DEFAULT_TERMS,
+    paymentTerms: DEFAULT_PAYMENT_TERMS,
+    cancellationTerms: DEFAULT_CANCELLATION_TERMS,
+    // VI. Payment Method
+    paymentMethods: DEFAULT_PAYMENT_METHOD,
+    // VII. Informasi Kontak (Statis, disimpan dalam state agar bisa diedit)
+    contactInfo: DEFAULT_CONTACT_INFO,
+};
+
+// Utility function to convert text with bullet points (\n separated) to HTML list
+const textToHtmlList = (text) => {
+    if (!text) return '';
+    const items = text.split('\n').filter(item => item.trim() !== '');
+    // Ensure <li> tags are used properly in the final HTML
+    return `<ul style="list-style-type: disc; margin-left: 20px;">${items.map(item => `<li style="margin-bottom: 5px;">${item.trim()}</li>`).join('')}</ul>`;
+};
+
+// --- Komponen ItineraryInput Row ---
+const ItineraryInput = ({ dayIndex, itinerary, setItinerary }) => {
+    const item = itinerary[dayIndex];
+
+    const handleChange = (field, value) => {
+        const newItinerary = [...itinerary];
+        newItinerary[dayIndex] = { ...item, [field]: value };
+        setItinerary(newItinerary);
+    };
+
+    const handleMealChange = (meal, checked) => {
+        const newItinerary = [...itinerary];
+        newItinerary[dayIndex] = { ...item, meals: { ...item.meals, [meal]: checked } };
+        setItinerary(newItinerary);
+    };
+
+    const handleDelete = () => {
+        setItinerary(itinerary.filter((_, i) => i !== dayIndex).map((item, index) => ({
+            ...item,
+            day: index + 1 // Re-index days after deletion
+        })));
+    };
+
+    return (
+        <div className="flex flex-col space-y-2 p-3 bg-white rounded-lg shadow-sm border border-gray-100 mb-4">
+            <h4 className="text-lg font-semibold text-blue-800">Hari {item.day}</h4>
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                {/* Kolom Akomodasi/Hotel - menggunakan 4 kolom penuh untuk kesederhanaan layout */}
+                <input
+                    type="text"
+                    placeholder="Akomodasi/Hotel"
+                    className="p-2 border rounded-md focus:ring-blue-500 focus:border-blue-500 col-span-4"
+                    value={item.accommodation}
+                    onChange={(e) => handleChange('accommodation', e.target.value)}
+                />
+            </div>
+
+            <div className="flex flex-col md:flex-row md:space-x-4">
+                {/* Aktivitas */}
+                <textarea
+                    placeholder="Aktivitas Harian (detail poin-poin kasar untuk AI)"
+                    rows="3"
+                    className="p-2 border rounded-md focus:ring-blue-500 focus:border-blue-500 w-full md:w-3/4 mb-2 md:mb-0"
+                    value={item.activity}
+                    onChange={(e) => handleChange('activity', e.target.value)}
+                ></textarea>
+                
+                {/* Meals Checkboxes */}
+                <div className="flex flex-col justify-start w-full md:w-1/4">
+                    <span className="text-sm font-medium text-gray-700 mb-1">Makanan:</span>
+                    <div className="flex space-x-3">
+                        {['B', 'L', 'D'].map(meal => (
+                            <label key={meal} className="flex items-center space-x-1 cursor-pointer">
+                                <input
+                                    type="checkbox"
+                                    className="form-checkbox h-4 w-4 text-blue-600 rounded"
+                                    checked={item.meals[meal]}
+                                    onChange={(e) => handleMealChange(meal, e.target.checked)}
+                                />
+                                <span className="text-sm">{meal}</span>
+                            </label>
+                        ))}
+                    </div>
+                    <button
+                        onClick={handleDelete}
+                        className="text-sm text-red-600 hover:text-red-800 font-medium mt-3 self-start"
+                    >
+                        Hapus Hari Ini
+                    </button>
+                </div>
+            </div>
+        </div>
+    );
+};
+
+// --- Komponen Main App ---
+const App = () => {
+    const [proposal, setProposal] = useState(initialPackageState);
+    const [isSaving, setIsSaving] = useState(false);
+    const [statusMessage, setStatusMessage] = useState('');
+    const [currentView, setCurrentView] = useState('generator'); // 'generator', 'preview'
+    const [aiLoading, setAiLoading] = useState(null); // 'description', 'itinerary', null
+    const [db, setDb] = useState(null);
+    const [auth, setAuth] = useState(null);
+    const [userId, setUserId] = useState(null);
+    const [drafts, setDrafts] = useState([]);
+    const [templates, setTemplates] = useState([]);
+
+    // 1. Inisialisasi Firebase dan Autentikasi
+    useEffect(() => {
+        if (!Object.keys(firebaseConfig).length) {
+            console.error("Firebase config is missing.");
+            return;
+        }
+
+        try {
+            setLogLevel('debug');
+            const app = initializeApp(firebaseConfig);
+            const firestore = getFirestore(app);
+            const firebaseAuth = getAuth(app);
+            setDb(firestore);
+            setAuth(firebaseAuth);
+
+            const unsubscribe = onAuthStateChanged(firebaseAuth, async (user) => {
+                if (user) {
+                    setUserId(user.uid);
+                } else {
+                    // Sign in anonymously if no token is available or user is signed out
+                    if (initialAuthToken) {
+                        await signInWithCustomToken(firebaseAuth, initialAuthToken);
+                    } else {
+                        const anonUser = await signInAnonymously(firebaseAuth);
+                        setUserId(anonUser.user.uid);
+                    }
+                }
+            });
+
+            return () => unsubscribe();
+        } catch (error) {
+            console.error("Firebase initialization or auth failed:", error);
+            setStatusMessage(`Error Firebase: ${error.message}`);
+        }
+    }, []);
+
+    // 2. Fetch Data (Drafts & Templates)
+    const fetchUserData = useCallback(async () => {
+        if (!db || !userId) return;
+
+        const setFetchStatus = (message) => {
+            // Prevent status message from clearing AI loading messages
+            if (aiLoading === null) {
+                setStatusMessage(message);
+                setTimeout(() => setStatusMessage(''), 3000);
+            }
+        };
+
+        const fetchCollection = async (collectionName, setState) => {
+            try {
+                const path = `/artifacts/${appId}/users/${userId}/${collectionName}`;
+                const q = query(collection(db, path));
+                const snapshot = await getDocs(q);
+                const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                setState(data.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)));
+            } catch (error) {
+                console.error(`Error fetching ${collectionName}:`, error);
+                setFetchStatus(`Gagal memuat ${collectionName.replace('_', ' ')}.`);
+            }
+        };
+
+        await Promise.all([
+            fetchCollection('tour_drafts', setDrafts),
+            fetchCollection('tour_templates', setTemplates)
+        ]);
+        setFetchStatus('Data draft dan template berhasil dimuat.');
+    }, [db, userId, aiLoading]);
+
+    useEffect(() => {
+        fetchUserData();
+    }, [fetchUserData]);
+
+    // 3. Logika Penyimpanan Draft/Template
+    const handleSave = async (isTemplate = false) => {
+        if (!db || !userId) {
+            setStatusMessage("Aplikasi belum siap (menunggu otentikasi).");
+            return;
+        }
+
+        const collectionName = isTemplate ? 'tour_templates' : 'tour_drafts';
+        const itemType = isTemplate ? 'Template' : 'Draft';
+        setIsSaving(true);
+
+        // Clean up data for storage (excluding 'time' and 'durationEstimate')
+        const dataToSave = {
+            ...proposal,
+            // Ensure itinerary is clean before saving
+            itinerary: proposal.itinerary.map(item => ({
+                day: item.day,
+                activity: item.activity,
+                accommodation: item.accommodation,
+                meals: item.meals
+            })),
+            userId,
+            timestamp: Date.now()
+        };
+
+        try {
+            const path = `/artifacts/${appId}/users/${userId}/${collectionName}`;
+            const docRef = await addDoc(collection(db, path), dataToSave);
+            setStatusMessage(`${itemType} berhasil disimpan dengan ID: ${docRef.id}`);
+            // Force refetch to update list
+            await fetchUserData();
+        } catch (error) {
+            console.error(`Error saving ${itemType}:`, error);
+            setStatusMessage(`Gagal menyimpan ${itemType}: ${error.message}`);
+        } finally {
+            setIsSaving(false);
+            setTimeout(() => setStatusMessage(''), 5000);
+        }
+    };
+
+    const handleDelete = async (id, isTemplate = false) => {
+        if (!db || !userId) return;
+
+        const collectionName = isTemplate ? 'tour_templates' : 'tour_drafts';
+        const itemType = isTemplate ? 'Template' : 'Draft';
+        
+        try {
+            const path = `/artifacts/${appId}/users/${userId}/${collectionName}/${id}`;
+            await deleteDoc(doc(db, path));
+            setStatusMessage(`${itemType} berhasil dihapus.`);
+            await fetchUserData(); // Refresh list
+        } catch (error) {
+            console.error(`Error deleting ${itemType}:`, error);
+            setStatusMessage(`Gagal menghapus ${itemType}.`);
+        }
+    };
+
+    // 4. Logika Integrasi Gemini
+    const callGeminiApi = async (systemPrompt, userQuery) => {
+        const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${API_KEY}`;
+        
+        const payload = {
+            contents: [{ parts: [{ text: userQuery }] }],
+            systemInstruction: {
+                parts: [{ text: systemPrompt }]
+            },
+        };
+
+        let lastDelay = 1000;
+        const maxRetries = 3;
+
+        for (let i = 0; i < maxRetries; i++) {
+            try {
+                const response = await fetch(apiUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+
+                if (response.status === 429 && i < maxRetries - 1) {
+                    console.log(`Rate limit exceeded. Retrying in ${lastDelay}ms...`);
+                    await new Promise(resolve => setTimeout(resolve, lastDelay));
+                    lastDelay *= 2; // Exponential backoff
+                    continue;
+                }
+
+                if (!response.ok) {
+                    const errorBody = await response.json();
+                    throw new Error(`API call failed: ${response.status} - ${errorBody.error.message}`);
+                }
+
+                const result = await response.json();
+                const text = result.candidates?.[0]?.content?.parts?.[0]?.text;
+                if (!text) throw new Error("API response was empty or malformed.");
+                return text;
+
+            } catch (error) {
+                console.error("Gemini API Error:", error);
+                if (i === maxRetries - 1) throw error;
+            }
+        }
+    };
+
+    const handleGenerateDescription = async () => {
+        if (!proposal.title || !proposal.destination) {
+            setStatusMessage("Mohon isi Judul Paket dan Destinasi Utama terlebih dahulu.");
+            return;
+        }
+
+        setAiLoading('description');
+        setStatusMessage('AI sedang membuat deskripsi menarik...');
+
+        const systemPrompt = "Anda adalah Copywriter Tour and Travel yang handal. Hasilkan ringkasan deskripsi yang menarik dan persuasif, maksimal 3 kalimat dalam Bahasa Indonesia, berdasarkan data yang diberikan.";
+        const userQuery = `Buatkan deskripsi ringkas untuk paket tour berjudul "${proposal.title}" dengan destinasi utama "${proposal.destination}". Tekankan pengalaman unik dan keindahan lokal.`;
+
+        try {
+            const generatedText = await callGeminiApi(systemPrompt, userQuery);
+            setProposal(prev => ({ ...prev, shortDescription: generatedText.trim() }));
+            setStatusMessage('Deskripsi berhasil dibuat oleh AI.');
+        } catch (error) {
+            setStatusMessage(`Gagal memanggil AI: ${error.message}. Coba lagi.`);
+        } finally {
+            setAiLoading(null);
+            setTimeout(() => setStatusMessage(''), 5000);
+        }
+    };
+
+    const handleRefineItinerary = async () => {
+        // Hanya menggunakan Hari dan Aktivitas untuk prompt
+        const itineraryText = proposal.itinerary.map(item => `Hari ${item.day}: ${item.activity}`).join('\n');
+        
+        if (!itineraryText.trim()) {
+            setStatusMessage("Mohon isi minimal satu aktivitas harian di Rencana Perjalanan.");
+            return;
+        }
+
+        setAiLoading('itinerary');
+        setStatusMessage('AI sedang menyempurnakan narasi rencana perjalanan...');
+
+        const systemPrompt = "Anda adalah ahli pembuatan proposal perjalanan. Ubah poin-poin kasar rencana perjalanan harian yang disediakan menjadi narasi itinerary yang mulus, mendetail, dan menggugah dalam Bahasa Indonesia. Pisahkan narasi setiap hari dengan dua baris baru.";
+        const userQuery = `Sempurnakan poin-poin itinerary berikut menjadi narasi: \n\n${itineraryText}`;
+
+        try {
+            const generatedText = await callGeminiApi(systemPrompt, userQuery);
+            
+            // Store the full narrative generated text separately for use in the preview document
+            setProposal(prev => ({
+                ...prev,
+                refinedItineraryNarrative: generatedText.trim()
+            }));
+            setStatusMessage('Narasi Itinerary berhasil disempurnakan. Lihat pratinjau.');
+        } catch (error) {
+            setStatusMessage(`Gagal memanggil AI: ${error.message}. Coba lagi.`);
+        } finally {
+            setAiLoading(null);
+            setTimeout(() => setStatusMessage(''), 5000);
+        }
+    };
+
+    // 5. Fungsi untuk Mengatur Data dan Pilihan
+    const handleLoad = (data, isTemplate = false) => {
+        // Ensure data integrity when loading from Firestore
+        const loadedData = {
+            ...initialPackageState,
+            ...data,
+            // Ensure itinerary is an array (and not null/undefined from previous save)
+            itinerary: Array.isArray(data.itinerary) ? data.itinerary : initialPackageState.itinerary,
+            contactInfo: data.contactInfo || DEFAULT_CONTACT_INFO,
+            refinedItineraryNarrative: data.refinedItineraryNarrative || null,
+        };
+        setProposal(loadedData);
+        setCurrentView('generator');
+        setStatusMessage(`Berhasil memuat ${isTemplate ? 'template' : 'draft'}: ${data.title}`);
+        setTimeout(() => setStatusMessage(''), 3000);
+    };
+
+    const handleAddDay = () => {
+        const newDay = proposal.itinerary.length + 1;
+        setProposal(prev => ({
+            ...prev,
+            itinerary: [
+                ...prev.itinerary,
+                // Nilai default baru, tanpa time dan durationEstimate
+                { day: newDay, activity: `Aktivitas Hari ${newDay}`, accommodation: "", meals: { B: true, L: true, D: true } }
+            ]
+        }));
+    };
+
+    // --- Proposal HTML Generation (MANDATORY for Preview/Export) ---
+    const proposalHtml = useMemo(() => {
+        const getMealText = (meals) => {
+            const list = ['B', 'L', 'D'].filter(m => meals[m]);
+            return list.length > 0 ? `(${list.join('/')})` : '';
+        };
+
+        const itineraryContent = proposal.itinerary.map((item, index) => {
+            // Use the refined narrative if available and it's the first day (as a block)
+            const activityText = proposal.refinedItineraryNarrative && index === 0 
+                ? proposal.refinedItineraryNarrative.replace(/\n\n/g, '<br><br>') 
+                : item.activity.replace(/\n/g, '<br>');
+
+            const isRefined = proposal.refinedItineraryNarrative && index === 0;
+            
+            // Kolom Waktu dan Durasi dihilangkan
+            return `
+                <tr>
+                    <td style="padding: 12px; border: 1px solid #e5e7eb; width: 10%; font-weight: 600; background-color: #f9fafb;">Hari ${item.day}</td>
+                    <td style="padding: 12px; border: 1px solid #e5e7eb; width: 50%;">
+                        ${activityText}
+                        ${isRefined ? `<p style="color: #1e40af; font-style: italic; margin-top: 10px;">(Teks ini disempurnakan oleh AI)</p>` : ''}
+                    </td>
+                    <td style="padding: 12px; border: 1px solid #e5e7eb; width: 30%;">
+                        ${item.accommodation || '-'}
+                    </td>
+                    <td style="padding: 12px; border: 1px solid #e5e7eb; width: 10%; text-align: center;">${getMealText(item.meals)}</td>
+                </tr>
+            `;
+        }).join('');
+
+        const currencyContent = Object.entries(proposal.priceBase).map(([currency, amount]) => {
+            if (amount > 0) {
+                const formattedAmount = new Intl.NumberFormat('id-ID', { style: 'currency', currency: currency, minimumFractionDigits: 0 }).format(amount);
+                return `<tr><td style="padding: 8px; border: 1px solid #e5e7eb; font-weight: 600;">${currency}</td><td style="padding: 8px; border: 1px solid #e5e7eb;">${formattedAmount}</td></tr>`;
+            }
+            return '';
+        }).join('');
+
+        return `
+            <div id="proposal-document" style="max-width: 800px; margin: 0 auto; padding: 30px; font-family: 'Inter', sans-serif; background-color: #ffffff; border: 1px solid #e5e7eb; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);">
+                
+                <!-- HEADER & TITLE -->
+                <div style="text-align: center; border-bottom: 2px solid #1e40af; padding-bottom: 20px; margin-bottom: 30px;">
+                    <h1 style="font-size: 28px; font-weight: 700; color: #1e40af; margin: 0;">EXPLORAR INDONESIA</h1>
+                    <p style="font-size: 16px; color: #4b5563; margin: 5px 0 0 0;">TOUR & TRAVEL PROPOSAL</p>
+                </div>
+
+                <!-- I. INFORMASI UMUM PAKET -->
+                <h2 style="font-size: 24px; font-weight: 600; color: #1f2937; margin-bottom: 20px; border-bottom: 1px solid #e5e7eb; padding-bottom: 5px;">${proposal.title || 'Judul Paket Tour'}</h2>
+                <table style="width: 100%; margin-bottom: 25px; border-collapse: collapse;">
+                    <tr><td style="width: 30%; font-weight: 600; padding: 5px 0;">Destinasi Utama</td><td style="width: 70%; padding: 5px 0;">: ${proposal.destination || '-'}</td></tr>
+                    <tr><td style="width: 30%; font-weight: 600; padding: 5px 0;">Durasi</td><td style="width: 70%; padding: 5px 0;">: ${proposal.duration || '-'}</td></tr>
+                    <tr><td style="width: 30%; font-weight: 600; padding: 5px 0;">Waktu/Periode</td><td style="width: 70%; padding: 5px 0;">: ${proposal.period || '-'}</td></tr>
+                </table>
+
+                <!-- Ilustrasi Paket (Placeholder) -->
+                <img src="${proposal.illustrationUrl}" alt="Ilustrasi Paket Tour" style="width: 100%; height: auto; border-radius: 8px; margin-bottom: 30px; object-fit: cover;">
+                
+                <!-- II. DESKRIPSI SINGKAT -->
+                <h3 style="font-size: 20px; font-weight: 600; color: #1f2937; margin-bottom: 10px;">Deskripsi Paket</h3>
+                <p style="font-size: 15px; color: #4b5563; line-height: 1.6; margin-bottom: 30px;">${proposal.shortDescription.replace(/\n/g, '<br>') || 'Deskripsi singkat paket tour.'}</p>
+                
+                <!-- II. RENCANA PERJALANAN (ITINERARY) -->
+                <h3 style="font-size: 20px; font-weight: 600; color: #1f2937; margin-bottom: 10px;">Rencana Perjalanan</h3>
+                <table style="width: 100%; border-collapse: collapse; margin-bottom: 30px; font-size: 14px;">
+                    <thead>
+                        <tr>
+                            <th style="padding: 12px; background-color: #1e40af; color: white; text-align: left; border: 1px solid #1e40af; border-radius: 4px 0 0 0; width: 10%;">Hari</th>
+                            <th style="padding: 12px; background-color: #1e40af; color: white; text-align: left; border: 1px solid #1e40af; width: 50%;">Aktivitas</th>
+                            <th style="padding: 12px; background-color: #1e40af; color: white; text-align: left; border: 1px solid #1e40af; width: 30%;">Akomodasi</th>
+                            <th style="padding: 12px; background-color: #1e40af; color: white; text-align: center; border: 1px solid #1e40af; border-radius: 0 4px 0 0; width: 10%;">Meals</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        ${itineraryContent || '<tr><td colspan="4" style="padding: 20px; text-align: center; color: #6b7280; border: 1px solid #e5e7eb;">Rencana perjalanan belum diisi.</td></tr>'}
+                    </tbody>
+                </table>
+                
+                <!-- III. HARGA & IV. INCLUDE/EXCLUDE -->
+                <div style="display: flex; gap: 30px; margin-bottom: 30px;">
+                    <div style="flex: 1;">
+                        <h3 style="font-size: 20px; font-weight: 600; color: #1f2937; margin-bottom: 10px;">Harga Dasar Paket</h3>
+                        <table style="width: 100%; border-collapse: collapse;">
+                            <tbody>
+                                ${currencyContent || '<tr><td colspan="2" style="padding: 8px; border: 1px solid #e5e7eb; color: #6b7280;">Harga belum diisi.</td></tr>'}
+                            </tbody>
+                        </table>
+                        <p style="font-size: 14px; margin-top: 10px; color: #4b5563;">Masa Berlaku Harga: ${proposal.priceValidity || '-'}</p>
+                        
+                        ${proposal.additionalPriceOptions ? `
+                            <h4 style="font-size: 16px; font-weight: 600; color: #1f2937; margin-top: 20px; margin-bottom: 5px;">Opsi Harga Tambahan</h4>
+                            <div style="font-size: 15px; color: #4b5563;">${textToHtmlList(proposal.additionalPriceOptions)}</div>
+                        ` : ''}
+                    </div>
+
+                    <div style="flex: 1;">
+                        <h3 style="font-size: 20px; font-weight: 600; color: #1f2937; margin-bottom: 10px;">Paket Termasuk</h3>
+                        <div style="font-size: 15px; color: #10b981; margin-bottom: 20px;">${textToHtmlList(proposal.included) || '<p style="color: #6b7280;">Belum diisi.</p>'}</div>
+                        
+                        <h3 style="font-size: 20px; font-weight: 600; color: #1f2937; margin-bottom: 10px;">Paket Tidak Termasuk</h3>
+                        <div style="font-size: 15px; color: #ef4444;">${textToHtmlList(proposal.excluded) || '<p style="color: #6b7280;">Belum diisi.</p>'}</div>
+                    </div>
+                </div>
+
+                <!-- V. SYARAT & KETENTUAN -->
+                <h3 style="font-size: 20px; font-weight: 600; color: #1f2937; margin-bottom: 15px; border-top: 1px solid #e5e7eb; padding-top: 20px;">Syarat & Ketentuan</h3>
+                
+                <h4 style="font-size: 16px; font-weight: 600; color: #374151; margin-bottom: 5px;">NOTES</h4>
+                <p style="font-size: 14px; color: #4b5563; line-height: 1.5; margin-bottom: 15px;">${proposal.notes.replace(/\n/g, '<br>')}</p>
+                
+                <h4 style="font-size: 16px; font-weight: 600; color: #374151; margin-bottom: 5px;">Ketentuan Umum</h4>
+                <p style="font-size: 14px; color: #4b5563; line-height: 1.5; margin-bottom: 15px;">${proposal.terms.replace(/\n/g, '<br>')}</p>
+
+                <h4 style="font-size: 16px; font-weight: 600; color: #374151; margin-bottom: 5px;">Ketentuan Pembayaran</h4>
+                <p style="font-size: 14px; color: #4b5563; line-height: 1.5; margin-bottom: 15px;">${proposal.paymentTerms.replace(/\n/g, '<br>')}</p>
+
+                <h4 style="font-size: 16px; font-weight: 600; color: #374151; margin-bottom: 5px;">Ketentuan Pembatalan</h4>
+                <p style="font-size: 14px; color: #4b5563; line-height: 1.5; margin-bottom: 30px;">${proposal.cancellationTerms.replace(/\n/g, '<br>')}</p>
+
+                <!-- VI. PAYMENT METHOD & VII. CONTACT -->
+                <div style="border-top: 2px solid #1e40af; padding-top: 20px; text-align: center;">
+                    <h4 style="font-size: 18px; font-weight: 700; color: #1f2937; margin-bottom: 10px;">Metode Pembayaran</h4>
+                    <p style="font-size: 14px; color: #4b5563; line-height: 1.5; margin-bottom: 20px; white-space: pre-wrap;">${proposal.paymentMethods}</p>
+
+                    <h4 style="font-size: 18px; font-weight: 700; color: #1f2937; margin-bottom: 10px;">Hubungi Kami</h4>
+                    <p style="font-size: 14px; color: #4b5563; line-height: 1.5; margin: 0;">PIC: ${proposal.contactInfo.pic}</p>
+                    <p style="font-size: 14px; color: #4b5563; line-height: 1.5; margin: 0;">Telp: ${proposal.contactInfo.phone}</p>
+                    <p style="font-size: 14px; color: #4b5563; line-height: 1.5; margin: 0;">Email: ${proposal.contactInfo.email}</p>
+                    <p style="font-size: 14px; color: #4b5563; line-height: 1.5; margin: 0;">Alamat: ${proposal.contactInfo.address}</p>
+                </div>
+            </div>
+        `;
+    }, [proposal]);
+
+    // Konversi ke Google Docs (Simulasi)
+    const handleConvertToGoogleDocs = () => {
+        // We provide the document HTML for client-side download.
+        // The user must manually import/paste this into Google Docs for best results.
+        
+        const htmlContent = proposalHtml;
+        const filename = `${proposal.title || 'Proposal_Tour'}_${Date.now()}.html`;
+        const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(url);
+
+        // Instruct user
+        setStatusMessage("Dokumen HTML proposal telah diunduh. Silakan buka Google Docs, buat dokumen baru, dan 'Sisipkan > Gambar/Teks' atau paste konten dari file HTML ini untuk formatting yang rapi.");
+        setTimeout(() => setStatusMessage(''), 8000);
+    };
+
+
+    const isAuthReady = !!userId;
+
+    const ProposalGenerator = (
+        <div className="p-6 md:p-10 bg-gray-50 min-h-screen">
+            <h1 className="text-3xl font-bold text-blue-800 mb-6 border-b pb-2">
+                Explorar Indonesia Proposal Generator
+            </h1>
+
+            {/* Status Message */}
+            {statusMessage && (
+                <div className={`p-3 mb-4 rounded-lg text-sm font-medium ${statusMessage.includes('Gagal') || statusMessage.includes('Error') ? 'bg-red-100 text-red-700' : 'bg-green-100 text-green-700'}`}>
+                    {statusMessage}
+                </div>
+            )}
+
+            {/* Aksi Utama */}
+            <div className="flex flex-wrap gap-3 mb-8 p-4 bg-white rounded-xl shadow-lg">
+                <button
+                    onClick={() => setCurrentView('preview')}
+                    className="flex-1 bg-green-500 hover:bg-green-600 text-white font-semibold py-2 px-4 rounded-lg shadow transition duration-200 min-w-[150px]"
+                >
+                    Lihat Preview Dokumen
+                </button>
+                <button
+                    onClick={() => handleSave(false)}
+                    disabled={!isAuthReady || isSaving}
+                    className="flex-1 bg-yellow-500 hover:bg-yellow-600 text-white font-semibold py-2 px-4 rounded-lg shadow transition duration-200 disabled:opacity-50 min-w-[150px]"
+                >
+                    {isSaving ? 'Menyimpan Draft...' : 'Simpan Draft'}
+                </button>
+                <button
+                    onClick={() => handleSave(true)}
+                    disabled={!isAuthReady || isSaving}
+                    className="flex-1 bg-yellow-700 hover:bg-yellow-800 text-white font-semibold py-2 px-4 rounded-lg shadow transition duration-200 disabled:opacity-50 min-w-[150px]"
+                >
+                    {isSaving ? 'Menyimpan Template...' : 'Simpan Template'}
+                </button>
+                <button
+                    onClick={handleConvertToGoogleDocs}
+                    className="flex-1 bg-red-600 hover:bg-red-700 text-white font-semibold py-2 px-4 rounded-lg shadow transition duration-200 min-w-[150px]"
+                >
+                    Convert ke Google Docs (.html)
+                </button>
+            </div>
+
+            {/* Kontainer Form dan Sidebar */}
+            <div className="grid grid-cols-1 lg:grid-cols-4 gap-8">
+                
+                {/* Sidebar Drafts & Templates */}
+                <div className="lg:col-span-1 space-y-6">
+                    <div className="bg-white p-4 rounded-xl shadow-lg">
+                        <h3 className="text-xl font-semibold text-gray-800 mb-4 border-b pb-2">Manajemen Drafts</h3>
+                        {drafts.length === 0 ? (
+                            <p className="text-sm text-gray-500 italic">Belum ada draft tersimpan.</p>
+                        ) : (
+                            drafts.slice(0, 5).map(d => (
+                                <div key={d.id} className="flex justify-between items-center border-b py-2 last:border-b-0">
+                                    <span onClick={() => handleLoad(d, false)} className="text-sm text-blue-600 hover:text-blue-800 cursor-pointer truncate mr-2">
+                                        {d.title || `Draft #${d.id.substring(0, 4)}`}
+                                    </span>
+                                    <button onClick={() => handleDelete(d.id, false)} className="text-red-500 hover:text-red-700 text-xs ml-2">Hapus</button>
+                                </div>
+                            ))
+                        )}
+                    </div>
+                    
+                    <div className="bg-white p-4 rounded-xl shadow-lg">
+                        <h3 className="text-xl font-semibold text-gray-800 mb-4 border-b pb-2">Template Standar</h3>
+                        {templates.length === 0 ? (
+                            <p className="text-sm text-gray-500 italic">Belum ada template tersimpan.</p>
+                        ) : (
+                            templates.slice(0, 5).map(t => (
+                                <div key={t.id} className="flex justify-between items-center border-b py-2 last:border-b-0">
+                                    <span onClick={() => handleLoad(t, true)} className="text-sm text-purple-600 hover:text-purple-800 cursor-pointer truncate mr-2">
+                                        {t.title || `Template #${t.id.substring(0, 4)}`}
+                                    </span>
+                                    <button onClick={() => handleDelete(t.id, true)} className="text-red-500 hover:text-red-700 text-xs ml-2">Hapus</button>
+                                </div>
+                            ))
+                        )}
+                    </div>
+                </div>
+
+                {/* Form Generator */}
+                <div className="lg:col-span-3 space-y-8 p-6 bg-white rounded-xl shadow-lg">
+                    
+                    {/* I. Informasi Umum Paket */}
+                    <Section title="I. Informasi Umum Paket">
+                        <Input label="Judul Paket" name="title" value={proposal.title} onChange={(e) => setProposal({ ...proposal, title: e.target.value })} />
+                        <Input label="Destinasi Utama" name="destination" value={proposal.destination} onChange={(e) => setProposal({ ...proposal, destination: e.target.value })} />
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            <Input label="Waktu/Periode Tour" name="period" value={proposal.period} onChange={(e) => setProposal({ ...proposal, period: e.target.value })} />
+                            <Input label="Durasi (e.g., 3 Hari 2 Malam)" name="duration" value={proposal.duration} onChange={(e) => setProposal({ ...proposal, duration: e.target.value })} />
+                        </div>
+                        <Input label="Foto Ilustrasi Paket (URL)" name="illustrationUrl" value={proposal.illustrationUrl} onChange={(e) => setProposal({ ...proposal, illustrationUrl: e.target.value })} />
+                    </Section>
+
+                    {/* II. Deskripsi & Rencana Perjalanan */}
+                    <Section title="II. Deskripsi & Rencana Perjalanan">
+                        <div className="flex flex-col space-y-2">
+                            <label className="text-sm font-medium text-gray-700">Deskripsi Singkat</label>
+                            <div className="flex space-x-2">
+                                <textarea
+                                    rows="3"
+                                    className="p-3 border border-gray-300 rounded-md focus:ring-blue-500 focus:border-blue-500 w-full"
+                                    value={proposal.shortDescription}
+                                    onChange={(e) => setProposal({ ...proposal, shortDescription: e.target.value })}
+                                    placeholder="Teks deskripsi singkat dan persuasif"
+                                ></textarea>
+                                <button
+                                    onClick={handleGenerateDescription}
+                                    disabled={aiLoading === 'description'}
+                                    className="px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white font-semibold rounded-lg shadow transition duration-200 whitespace-nowrap disabled:opacity-50"
+                                >
+                                    {aiLoading === 'description' ? 'AI Bekerja...' : 'Generate Deskripsi'}
+                                </button>
+                            </div>
+                        </div>
+
+                        <div className="mt-6">
+                            <div className="flex justify-between items-center mb-4">
+                                <h4 className="text-lg font-semibold text-gray-800">Rencana Perjalanan Harian</h4>
+                                <button
+                                    onClick={handleAddDay}
+                                    className="px-3 py-1 bg-indigo-500 hover:bg-indigo-600 text-white text-sm font-semibold rounded-lg transition duration-200"
+                                >
+                                    + Tambah Hari
+                                </button>
+                            </div>
+                            
+                            {proposal.itinerary.map((item, index) => (
+                                <ItineraryInput
+                                    key={item.day}
+                                    dayIndex={index}
+                                    itinerary={proposal.itinerary}
+                                    setItinerary={(newItinerary) => setProposal({ ...proposal, itinerary: newItinerary })}
+                                />
+                            ))}
+
+                            <div className="flex justify-end mt-4">
+                                <button
+                                    onClick={handleRefineItinerary}
+                                    disabled={aiLoading === 'itinerary'}
+                                    className="px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white font-semibold rounded-lg shadow transition duration-200 whitespace-nowrap disabled:opacity-50"
+                                >
+                                    {aiLoading === 'itinerary' ? 'AI Menyempurnakan...' : 'Sempurnakan Teks Itinerary'}
+                                </button>
+                            </div>
+                            {proposal.refinedItineraryNarrative && (
+                                <p className="mt-2 text-sm text-green-600 italic">
+                                    *Narasi Itinerary Sempurna AI siap di pratinjau.
+                                </p>
+                            )}
+                        </div>
+                    </Section>
+
+                    {/* III. Harga & Opsi */}
+                    <Section title="III. Harga & Opsi">
+                        <h4 className="text-lg font-semibold text-gray-800 mb-2">Harga Dasar Paket (WAJIB)</h4>
+                        <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-4">
+                            {Object.keys(proposal.priceBase).map(currency => (
+                                <div key={currency}>
+                                    <label className="block text-xs font-medium text-gray-500 mb-1">{currency}</label>
+                                    <input
+                                        type="number"
+                                        placeholder={currency}
+                                        className="p-2 border rounded-md focus:ring-blue-500 focus:border-blue-500 w-full"
+                                        value={proposal.priceBase[currency]}
+                                        onChange={(e) => setProposal(prev => ({
+                                            ...prev,
+                                            priceBase: { ...prev.priceBase, [currency]: Number(e.target.value) }
+                                        }))}
+                                    />
+                                </div>
+                            ))}
+                        </div>
+                        <Textarea label="Pilihan Harga Tambahan (Bullet points, pisahkan baris)" rows="3" name="additionalPriceOptions" value={proposal.additionalPriceOptions} onChange={(e) => setProposal({ ...proposal, additionalPriceOptions: e.target.value })} />
+                        <Input label="Masa Berlaku Harga" name="priceValidity" value={proposal.priceValidity} onChange={(e) => setProposal({ ...proposal, priceValidity: e.target.value })} />
+                    </Section>
+
+                    {/* IV. Detail Konten Wajib */}
+                    <Section title="IV. Detail Konten Wajib">
+                        <Textarea label="Paket Termasuk (Bullet points, pisahkan baris)" rows="4" name="included" value={proposal.included} onChange={(e) => setProposal({ ...proposal, included: e.target.value })} />
+                        <Textarea label="Paket Tidak Termasuk (Bullet points, pisahkan baris)" rows="4" name="excluded" value={proposal.excluded} onChange={(e) => setProposal({ ...proposal, excluded: e.target.value })} />
+                    </Section>
+
+                    {/* V. Syarat & Ketentuan (T&C) & NOTES */}
+                    <Section title="V. Syarat & Ketentuan & NOTES">
+                        <Textarea label="NOTES" rows="3" name="notes" value={proposal.notes} onChange={(e) => setProposal({ ...proposal, notes: e.target.value })} />
+                        <Textarea label="Syarat & Ketentuan Umum" rows="4" name="terms" value={proposal.terms} onChange={(e) => setProposal({ ...proposal, terms: e.target.value })} />
+                        <Textarea label="Ketentuan Pembayaran" rows="4" name="paymentTerms" value={proposal.paymentTerms} onChange={(e) => setProposal({ ...proposal, paymentTerms: e.target.value })} />
+                        <Textarea label="Ketentuan Pembatalan" rows="4" name="cancellationTerms" value={proposal.cancellationTerms} onChange={(e) => setProposal({ ...proposal, cancellationTerms: e.target.value })} />
+                    </Section>
+
+                    {/* VI. Payment Method & VII. Informasi Kontak */}
+                    <Section title="VI. Metode Pembayaran & VII. Informasi Kontak">
+                        <Textarea label="Metode Pembayaran" rows="4" name="paymentMethods" value={proposal.paymentMethods} onChange={(e) => setProposal({ ...proposal, paymentMethods: e.target.value })} />
+                        
+                        <h4 className="text-lg font-semibold text-gray-800 mt-6 mb-2">Informasi Kontak (Footer Proposal)</h4>
+                        <Input label="Nama PIC" name="pic" value={proposal.contactInfo.pic} onChange={(e) => setProposal(prev => ({ ...prev, contactInfo: { ...prev.contactInfo, pic: e.target.value } }))} />
+                        <Input label="Nomor Telepon" name="phone" value={proposal.contactInfo.phone} onChange={(e) => setProposal(prev => ({ ...prev, contactInfo: { ...prev.contactInfo, phone: e.target.value } }))} />
+                        <Input label="Email" name="email" value={proposal.contactInfo.email} onChange={(e) => setProposal(prev => ({ ...prev, contactInfo: { ...prev.contactInfo, email: e.target.value } }))} />
+                        <Input label="Alamat Kantor" name="address" value={proposal.contactInfo.address} onChange={(e) => setProposal(prev => ({ ...prev, contactInfo: { ...prev.contactInfo, address: e.target.value } }))} />
+                    </Section>
+
+                </div>
+            </div>
+        </div>
+    );
+
+    const ProposalPreview = (
+        <div className="p-6 md:p-10 bg-gray-100 min-h-screen">
+            <div className="mb-6 flex justify-between items-center border-b pb-2">
+                <h1 className="text-3xl font-bold text-gray-800">Preview Proposal</h1>
+                <button
+                    onClick={() => setCurrentView('generator')}
+                    className="bg-red-600 hover:bg-red-700 text-white font-semibold py-2 px-4 rounded-lg shadow transition duration-200"
+                >
+                    Kembali ke Generator
+                </button>
+            </div>
+            
+            <div
+                dangerouslySetInnerHTML={{ __html: proposalHtml }}
+                className="prose max-w-none" // Tailwind's prose utility for readability
+            />
+            
+            <div className="mt-6 p-4 bg-yellow-100 border-l-4 border-yellow-500 text-yellow-700 rounded-lg">
+                <p className="font-semibold">Instruksi Ekspor ke Google Docs:</p>
+                <p className="text-sm">Tekan tombol 'Convert ke Google Docs (.html)' di halaman Generator untuk mengunduh file HTML proposal. Silakan buka Google Docs, buat dokumen baru, dan Anda dapat menyalin konten dari file HTML ini, atau menggunakan fitur impor/sisipkan di Google Docs untuk menjaga *formatting* profesional.
+                </p>
+            </div>
+        </div>
+    );
+
+    return (
+        <div className="font-['Inter']">
+            {currentView === 'generator' ? ProposalGenerator : ProposalPreview}
+        </div>
+    );
+};
+
+// Komponen Pembantu
+const Section = ({ title, children }) => (
+    <div className="border-b pb-4">
+        <h2 className="text-2xl font-semibold text-gray-800 mb-5 text-blue-800">{title}</h2>
+        <div className="space-y-4">
+            {children}
+        </div>
+    </div>
+);
+
+const Input = ({ label, name, value, onChange }) => (
+    <div className="flex flex-col space-y-1">
+        <label htmlFor={name} className="text-sm font-medium text-gray-700">{label}</label>
+        <input
+            id={name}
+            type="text"
+            className="p-3 border border-gray-300 rounded-md focus:ring-blue-500 focus:border-blue-500"
+            value={value}
+            onChange={onChange}
+        />
+    </div>
+);
+
+const Textarea = ({ label, name, value, onChange, rows = 3 }) => (
+    <div className="flex flex-col space-y-1">
+        <label htmlFor={name} className="text-sm font-medium text-gray-700">{label}</label>
+        <textarea
+            id={name}
+            rows={rows}
+            className="p-3 border border-gray-300 rounded-md focus:ring-blue-500 focus:border-blue-500"
+            value={value}
+            onChange={onChange}
+        />
+    </div>
+);
+
+export default App;
